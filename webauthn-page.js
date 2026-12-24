@@ -115,18 +115,33 @@
     });
   }
 
-  function patch(target, property, replace) {
-    const descriptor = Object.getOwnPropertyDescriptor(target, property);
-    if (typeof target[property] !== "function" || (descriptor && !descriptor.configurable)) return;
-    const original = target[property];
+  function patch(target, property, replace, source = target) {
+    if (Object.getOwnPropertyDescriptor(target, property)?.configurable === false) return;
+    const original = source[property];
+    if (typeof original !== "function") return;
     Object.defineProperty(target, property, {value: replace(original), configurable: true, writable: true});
   }
 
-  for (const method of ["create", "get"]) {
-    patch(container, method, (original) => async function (options) {
-      if (this !== container || !options?.publicKey || options.mediation === "silent" ||
+  const methods = ["create", "get"];
+  let credentials = container;
+  if (methods.some((method) => Object.getOwnPropertyDescriptor(container, method)?.configurable === false)) {
+    // Another manager may have locked its methods and captured Chrome's fallback already.
+    // Leave that container intact and delegate to it with the native receiver.
+    const wrapper = Object.create(container);
+    for (const method of ["store", "preventSilentAccess"]) {
+      patch(wrapper, method, (original) => original.bind(container), container);
+    }
+    if (Reflect.defineProperty(navigator, "credentials", {value: wrapper, configurable: true})) {
+      credentials = wrapper;
+    }
+  }
+
+  for (const method of methods) {
+    patch(credentials, method, (original) => async function (options) {
+      if (this !== credentials) return original.call(this, options);
+      if (!options?.publicKey || options.mediation === "silent" ||
           (method === "create" && options.mediation === "conditional")) {
-        return original.call(this, options);
+        return original.call(container, options);
       }
       const data = await ask({
         method,
@@ -134,8 +149,8 @@
         options: encodeOptions(options.publicKey),
       }, options.signal, options.mediation === "conditional" ? 300_000 :
         Math.min(120_000, Math.max(1_000, Number(options.publicKey.timeout) || 90_000)));
-      return data.value?.fallback ? original.call(this, options) : makeCredential(data.value, method);
-    });
+      return data.value?.fallback ? original.call(container, options) : makeCredential(data.value, method);
+    }, container);
   }
 
   for (const property of ["isUserVerifyingPlatformAuthenticatorAvailable", "isConditionalMediationAvailable"]) {
